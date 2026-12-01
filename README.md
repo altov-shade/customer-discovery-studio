@@ -17,6 +17,10 @@ No build step. Any static file server works.
 node --test tests/analysis.test.js
 ```
 
+## Design
+
+The interface uses a light "Hypothesis Board" design: hypotheses rank live by evidence strength and rerank when the segment changes. See `DESIGN.md` for the design system and `PRODUCT.md` for product context.
+
 ## Layout
 
 - `js/data.js` simulated funnel, interviews, tickets, hypotheses, interview candidates

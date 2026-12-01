@@ -1,4 +1,5 @@
-/* Customer Discovery Studio: Review evidence -> Choose what to investigate -> Discovery brief. All data is simulated. */
+/* Customer Discovery Studio: Review evidence -> Rank and investigate -> Discovery brief. All data is simulated.
+   Views only. Business logic lives in js/analysis.js and js/data.js. */
 (function () {
   const D = window.Data, A = window.Analysis;
   const { num, pct } = A;
@@ -12,203 +13,311 @@
     hid: null,          // H1..H4
     picks: [],          // candidate ids
     copied: false,
+    changed: {},        // hypothesis id -> {from, to, dir} after a segment switch
   };
   window.__state = state;
 
   const STEP_DEFS = [
-    { key: 'evidence', n: 1, t: 'Review the evidence', s: 'What are customers telling us?' },
-    { key: 'investigate', n: 2, t: 'Choose what to investigate', s: 'Segment, hypothesis, people' },
-    { key: 'brief', n: 3, t: 'Create a discovery brief', s: 'Copy it and decide' },
+    { key: 'evidence', n: 1, t: 'Review the evidence', sh: 'Evidence' },
+    { key: 'investigate', n: 2, t: 'Choose what to investigate', sh: 'Investigate' },
+    { key: 'brief', n: 3, t: 'Discovery brief', sh: 'Brief' },
   ];
   const order = STEP_DEFS.map((s) => s.key);
   const ready = () => !!(state.seg && state.hid && state.picks.length);
 
-  const segChip = (k) => `<span class="chip ${k === 'small' ? 'small-c' : k === 'larger' ? 'larger-c' : 'neutral'}">${esc(D.SEGMENTS[k].label)}</span>`;
-  const themeChip = (t) => `<span class="chip ${t === 'try' ? 'warn' : t === 'approval' ? 'larger-c' : 'neutral'}">${esc(D.THEMES[t])}</span>`;
-  const toneChip = (tone, label) => `<span class="chip ${tone}">${esc(label)}</span>`;
+  /* ---------- icons (one stroke family) ---------- */
+  const I = {
+    check: '<path d="M3.5 8.5l3 3 6-7"/>',
+    up: '<path d="M8 13V3M4 7l4-4 4 4"/>',
+    down: '<path d="M8 3v10M4 9l4 4 4-4"/>',
+    alert: '<circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h0"/>',
+    gap: '<circle cx="8" cy="8" r="6"/><path d="M5.5 8h5"/>',
+    copy: '<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 009.5 2h-6A1.5 1.5 0 002 3.5v6A1.5 1.5 0 003.5 11H5"/>',
+    left: '<path d="M10 3L5 8l5 5"/>',
+    right: '<path d="M6 3l5 5-5 5"/>',
+    reset: '<path d="M2.5 8a5.5 5.5 0 109.6-3.7M12.5 2v3h-3"/>',
+    wand: '<path d="M3 13l7-7M9.5 2.5v2M12.5 5.5h2M11.6 3.4l1.4-1.4"/>',
+  };
+  const icon = (k, cls = '') => `<svg class="ico ${cls}" viewBox="0 0 16 16" aria-hidden="true">${I[k]}</svg>`;
 
-  /* ---------- stepper ---------- */
+  /* ---------- small helpers ---------- */
+  const TIER_ORDER = ['leading', 'emerging', 'conflicted', 'thin', 'against', 'none'];
+  const TIER_SHORT = { leading: 'Leading', emerging: 'Emerging', conflicted: 'Mixed', thin: 'Thin', against: 'Against', none: 'No evidence' };
+  const tierPill = (st) => `<span class="pill t-${st.tier}">${esc(st.label)}</span>`;
+  const segTag = (k) => `<span class="seg-tag ${k}">${esc(D.SEGMENTS[k].label)}</span>`;
+  const idTag = (id) => `<span class="id">${esc(id)}</span>`;
+  const hypOf = (id) => D.HYPOTHESES.find((h) => h.id === id);
+
+  function ranked(seg) {
+    const rows = D.HYPOTHESES.map((h) => ({ h, st: seg ? A.strength(h.id, seg) : null, tk: seg ? A.ticketShare(h.id, seg) : null }));
+    if (!seg) return rows;
+    return rows.sort((x, y) => (TIER_ORDER.indexOf(x.st.tier) - TIER_ORDER.indexOf(y.st.tier))
+      || (y.st.s - x.st.s) || (x.st.a - y.st.a) || (y.tk.share - x.tk.share) || x.h.id.localeCompare(y.h.id));
+  }
+
+  /* ---------- top bar ---------- */
   function renderStepper() {
-    $('#stepper').innerHTML = STEP_DEFS.map((s) => {
-      const idx = order.indexOf(s.key), cur = order.indexOf(state.step);
+    const cur = order.indexOf(state.step);
+    const steps = STEP_DEFS.map((s) => {
+      const idx = order.indexOf(s.key);
       const disabled = s.key === 'brief' && !ready();
-      const cls = ['step', s.key === state.step ? 'current' : '', idx < cur ? 'done' : ''].join(' ');
-      return `<button class="${cls}" data-go="${s.key}" data-fk="step-${s.key}" ${disabled ? 'disabled title="Choose a segment, a hypothesis and at least one person to interview first"' : ''} ${s.key === state.step ? 'aria-current="step"' : ''}>
-        <span class="dot">${idx < cur ? '✓' : s.n}</span>
-        <span><span class="t">${s.t}</span><br><span class="s">${s.s}</span></span></button>`;
+      return `<button class="step ${idx < cur ? 'done' : ''}" data-go="${s.key}" data-fk="step-${s.key}" ${disabled ? 'disabled title="Choose a segment, a hypothesis and at least one interviewee first"' : ''} ${idx === cur ? 'aria-current="step"' : ''}>
+        <span class="n">${idx < cur ? icon('check') : s.n}</span><span class="full">${s.t}</span><span class="short">${s.sh}</span></button>`;
     }).join('');
+    const bits = [];
+    if (state.seg) bits.push(`<b>${esc(D.SEGMENTS[state.seg].label)}</b>`);
+    if (state.hid) bits.push(`<b>${esc(state.hid)} ${esc(hypOf(state.hid).short)}</b>`);
+    if (state.picks.length) bits.push(`<b>${state.picks.length} ${state.picks.length === 1 ? 'interviewee' : 'interviewees'}</b>`);
+    const path = bits.length ? `<span class="pathline" aria-label="Your choices">${bits.join('<span class="sep">/</span>')}</span>` : '';
+    $('#stepper').innerHTML = steps + '<span class="spacer"></span>' + path;
+  }
+
+  function actionbar(left, right, hint) {
+    return `<div class="actionbar"><div class="shell">${left || ''}${hint ? `<span class="hint">${esc(hint)}</span>` : '<span class="grow"></span>'}${right || ''}</div></div>`;
   }
 
   /* ---------- step 1: evidence ---------- */
-  function funnelHtml() {
-    const rows = D.STEPS.map((st, i) => {
-      const bars = ['small', 'larger'].map((k) => {
-        const f = D.FUNNEL[k];
-        return `<div class="f-bar-wrap compare"><div class="f-track"><div class="f-bar ${k}" style="width:${(f[i] / f[0]) * 100}%">${pct(f[i] / f[0], 0)}</div></div>
-          <div class="f-count"><b class="num">${num(f[i])}</b></div></div>`;
-      }).join('');
-      let html = `<div class="f-row ${i === 2 ? 'hl' : ''}"><div class="f-label">${st.label}<small>${st.hint}</small></div><div class="f-bars">${bars}</div></div>`;
-      if (i < D.STEPS.length - 1) {
-        const chips = ['small', 'larger'].map((k) => {
-          const f = D.FUNNEL[k], r = f[i + 1] / f[i];
-          const key = i === 1;
-          return `<span class="chip ${key ? 'big' : k === 'small' ? 'small-c' : 'larger-c'}" ${key ? 'data-invite-chip="' + k + '"' : ''}>${k === 'small' ? 'Small' : 'Larger'}: ${pct(r, 0)} continue</span>`;
-        }).join('');
-        html += `<div class="f-conn"><span></span><div>${chips}</div></div>`;
-      }
-      return html;
+  function funnelChart() {
+    const W = 760, H = 290, L = 48, R = 28, T = 34, B = 52;
+    const xs = D.STEPS.map((_, i) => L + i * ((W - L - R) / (D.STEPS.length - 1)));
+    const y = (p) => T + (1 - p) * (H - T - B);
+    const series = [
+      { k: 'larger', c: 'var(--seg-larger)', above: true },
+      { k: 'small', c: 'var(--seg-small)', above: false },
+    ];
+    const grid = [0, .25, .5, .75, 1].map((p) => `<line x1="${L}" x2="${W - R}" y1="${y(p)}" y2="${y(p)}" stroke="var(--rule)" ${p === 0 ? '' : 'stroke-dasharray="2 4"'}/>
+      <text x="${L - 10}" y="${y(p) + 4}" text-anchor="end" font-size="11" fill="var(--ink-3)">${p * 100}%</text>`).join('');
+    const band = `<rect x="${xs[1]}" y="${T - 22}" width="${xs[2] - xs[1]}" height="${H - B - T + 22}" fill="#efeee9"/>
+      <text x="${(xs[1] + xs[2]) / 2}" y="${T - 8}" text-anchor="middle" font-size="11.5" font-weight="650" fill="var(--ink-2)">Invite step</text>`;
+    const lines = series.map((s) => {
+      const f = D.FUNNEL[s.k], pts = f.map((v, i) => [xs[i], y(v / f[0])]);
+      const path = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+      const dots = pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="4.5" fill="#fff" stroke="${s.c}" stroke-width="2.5"/>
+        ${i ? `<text x="${p[0] + (i === pts.length - 1 ? -8 : 0)}" y="${p[1] + (s.above ? -12 : 21)}" text-anchor="${i === pts.length - 1 ? 'end' : 'middle'}" font-size="12.5" font-weight="650" fill="${s.c}">${pct(f[i] / f[0], 0)}</text>` : ''}`).join('');
+      return `<path d="${path}" fill="none" stroke="${s.c}" stroke-width="2.5" stroke-linejoin="round"/>${dots}`;
     }).join('');
-    return `<div class="funnel">${rows}</div>`;
+    const labels = D.STEPS.map((st, i) => `<text x="${xs[i]}" y="${H - B + 24}" text-anchor="${i === 0 ? 'start' : i === D.STEPS.length - 1 ? 'end' : 'middle'}" font-size="12.5" font-weight="600" fill="var(--ink)">${esc(st.label)}</text>`).join('');
+    return `<svg class="funnel-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Share of sign-ups reaching each step. Small teams: 100%, 50%, 35%, 21%. Larger teams: 100%, 80%, 40%, 28%.">${band}${grid}${lines}${labels}</svg>`;
   }
 
-  function evidenceHtml() {
-    const f = state.filter;
-    const show = (e) => f === 'all' || e.theme === f;
-    const iv = D.EVIDENCE.filter((e) => e.type === 'interview' && show(e));
-    const tk = D.EVIDENCE.filter((e) => e.type === 'ticket' && show(e));
-    const filters = [['all', 'All evidence'], ['try', D.THEMES.try], ['approval', D.THEMES.approval], ['other', D.THEMES.other]]
-      .map(([k, l]) => `<button class="filter" data-filter="${k}" data-fk="filter-${k}" aria-pressed="${f === k}">${esc(l)}</button>`).join('');
-    const quotes = iv.map((e) => `<article class="quote" data-ev="${e.id}">
-      <div class="quote-top"><span class="id">${e.id} · Interview</span><span class="sim-tag">Simulated</span></div>
-      <p>“${esc(e.text)}”</p>
-      <div class="tags">${segChip(e.seg)}${themeChip(e.theme)}</div>
-      <footer><b>${esc(e.who)}</b>, ${esc(e.role)}</footer></article>`).join('');
-    const tickets = tk.map((e) => `<div class="ticket" data-ev="${e.id}"><span class="id">${e.id}</span>${segChip(e.seg)}<span>“${esc(e.text)}”</span></div>`).join('');
-    const tbars = ['small', 'larger'].map((k) => {
-      const total = D.TICKET_THEMES[k].reduce((s, t) => s + t.count, 0);
-      return `<div><h4 class="sub">${esc(D.SEGMENTS[k].label)}: ${total} invite tickets, last 8 weeks</h4><div class="bars">${D.TICKET_THEMES[k].map((t) =>
-        `<div class="bar-row"><div>${esc(t.label)}<div class="track"><div class="fill ${k}" style="width:${(t.count / total) * 100}%"></div></div></div><div class="v">${t.count} · ${pct(t.count / total, 0)}</div></div>`).join('')}</div></div>`;
+  function funnelTable() {
+    const rows = ['small', 'larger'].map((k) => {
+      const f = D.FUNNEL[k], inv = A.inviteStep(k);
+      return `<tr><td>${segTag(k)}</td>${f.map((v) => `<td>${num(v)}</td>`).join('')}<td class="hl"><b>${pct(inv.rate, 0)}</b></td></tr>`;
     }).join('');
-    return `<section class="card section-gap">
-      <div class="card-head"><div><h2>What customers say</h2><p class="muted small">Interview excerpts and support tickets about the invite step. Every quote is simulated.</p></div>
-      <div class="chips" role="group" aria-label="Filter evidence">${filters}</div></div>
-      <h4 class="sub">Interview excerpts <span class="muted">(${iv.length})</span></h4>
-      <div class="quotes">${quotes || '<p class="muted">No interviews in this group.</p>'}</div>
-      <h4 class="sub" style="margin-top:24px">Support tickets <span class="muted">(${tk.length})</span></h4>
-      <div class="tickets">${tickets || '<p class="muted">No tickets in this group.</p>'}</div>
-      <div class="two-col section-gap">${tbars}</div>
-      <p class="note">Ticket counts only include people who chose to write in, so they show what is loud, not necessarily what is common.</p>
-    </section>`;
+    return `<div class="table-scroll"><table class="data"><thead><tr><th>Segment</th><th>Sign-ups</th><th>Set up</th><th>Invited</th><th>First run</th><th>Invited after setup</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
-  function viewEvidence() {
-    const s = A.inviteStep('small'), l = A.inviteStep('larger');
-    return `<div class="intro"><div class="eyebrow">Step 1 of 3 · Review the evidence</div>
-      <h1>${esc(D.QUESTION)}</h1>
-      <p class="lede">Loomwork asks new trials to invite a teammate right after workspace setup. Start with where people leave, then read what they say.</p></div>
-      <div class="grid-2">
-        <section class="card"><div class="card-head"><div><h2>Funnel by team size</h2><p class="muted small">Share of sign-ups reaching each step, last 8 weeks (simulated, reused from Growth Experiment Studio).</p></div>
-          <div class="legend"><span><i style="background:var(--small)"></i>Small (1–10)</span><span><i style="background:var(--larger)"></i>Larger (11–200)</span></div></div>
-          ${funnelHtml()}
-          <p class="note">Small teams lose more at workspace setup; larger teams lose most at the invite step. This case study focuses on the invite step.</p></section>
-        <section class="card insight"><h2>The invite step</h2>
-          <div class="row"><div class="big-num num" data-lost="larger">${pct(l.lostRate, 0)}</div><p class="muted small">of larger-team trials that finished setup never invited anyone (${num(l.lost)} of ${num(l.from)}).</p></div>
-          <div class="row"><div class="big-num num" style="color:var(--small)" data-lost="small">${pct(s.lostRate, 0)}</div><p class="muted small">of small-team trials that finished setup never invited anyone (${num(s.lost)} of ${num(s.from)}).</p></div>
-          <div class="callout"><b>Two different stories.</b> Some people want to try Loomwork before inviting anyone. Others need IT approval first. The evidence below does not yet say which matters more, or for whom.</div></section>
-      </div>
-      ${evidenceHtml()}
-      <div class="actions"><button class="btn primary" data-go="investigate" data-fk="next">Choose what to investigate →</button></div>`;
-  }
-
-  /* ---------- step 2: investigate ---------- */
-  function evItem(e, label) {
-    return `<div class="ev-item" data-ev="${e.id}"><div class="meta"><b>${e.id}</b> ${esc(D.TYPES[e.type])} ${e.followUp ? toneChip('good', 'Follow-up evidence') : ''}${segChip(e.seg)}${label ? toneChip(label.tone, label.text) : ''}</div>“${esc(e.text)}”</div>`;
+  function lossPanel() {
+    const rows = ['larger', 'small'].map((k) => {
+      const inv = A.inviteStep(k);
+      return `<div class="loss" data-lost="${k}"><div class="loss-top">${segTag(k)}<span class="loss-val" style="color:var(--seg-${k})">${pct(inv.lostRate, 0)}</span></div>
+        <div class="loss-meter" aria-hidden="true"><span style="width:${inv.rate * 100}%;background:var(--seg-${k})"></span><span style="flex:1;background:repeating-linear-gradient(135deg,#e4e2db 0 4px,#efeee9 4px 8px)"></span></div>
+        <p><b class="num">${num(inv.lost)}</b> of ${num(inv.from)} trials that finished setup never invited anyone.</p></div>`;
+    }).join('');
+    return `<section class="panel"><div class="panel-head"><div><h2>Lost at the invite step</h2><p>Finished setup but never sent an invitation</p></div></div>
+      <div class="loss-list">${rows}</div>
+      <div class="note-box"><b>Two different stories.</b> Some people want to try Loomwork before inviting anyone; others need IT approval first. The evidence below does not yet say which matters more, or for whom.</div></section>`;
   }
 
   function evidencePanel() {
-    const { seg, hid } = state, h = D.HYPOTHESES.find((x) => x.id === hid);
-    const st = A.strength(hid, seg), e = st.evidence, tk = A.ticketShare(hid, seg), gaps = A.gapsFor(hid, seg);
-    const sup = e.support.map((x) => evItem(x)).join('') || '<div class="ev-item"><span class="none">Nothing supports this yet.</span></div>';
-    const mix = e.against.map((x) => evItem(x, { tone: 'bad', text: 'Argues against' })).concat(e.mixed.map((x) => evItem(x, { tone: 'warn', text: 'Mixed' }))).join('') || '<div class="ev-item"><span class="none">Nothing contradicts it yet. That is a gap, not a good sign.</span></div>';
-    const fu = A.followUpFor(hid, seg);
-    const fuHtml = fu.length ? `<div class="followup" data-followup><h4>Follow-up evidence <span class="muted">· arrived after discovery, not counted in the rating</span></h4>${fu.map((x) => evItem(x)).join('')}</div>` : '';
-    const mis = gaps.map((g) => `<div class="ev-item"><div>${esc(g)}</div></div>`).join('');
-    return `<section class="card section-gap" id="evpanel" data-tier="${st.tier}">
-      <div class="card-head"><div><h2>Evidence for “${esc(h.short)}” in ${esc(D.SEGMENTS[seg].lower)}</h2>
-        <p class="muted small">${esc(h.statement)}</p></div>${toneChip(st.tone, st.label)}</div>
-      <div class="stat-line"><span>Supporting items</span><b data-n="support">${st.s}</b></div>
-      <div class="stat-line"><span>Mixed items</span><b data-n="mixed">${st.m}</b></div>
-      <div class="stat-line"><span>Items arguing against</span><b data-n="against">${st.a}</b></div>
-      ${tk.count ? `<div class="stat-line"><span>Invite tickets that fit (simulated)</span><b>${tk.count} of ${tk.total} (${pct(tk.share, 0)})</b></div>` : ''}
-      <div class="ev-cols">
-        <div class="ev-col sup"><h4>Supports <span>${e.support.length}</span></h4>${sup}</div>
-        <div class="ev-col mix"><h4>Mixed or against <span>${e.mixed.length + e.against.length}</span></h4>${mix}</div>
-        <div class="ev-col mis"><h4>Missing <span>${gaps.length}</span></h4>${mis}</div>
-      </div>${fuHtml}</section>`;
+    const f = state.filter;
+    const show = (e) => f === 'all' || e.theme === f;
+    const base = D.EVIDENCE.filter((e) => e.type !== 'data');
+    const count = (k) => base.filter((e) => k === 'all' || e.theme === k).length;
+    const iv = base.filter((e) => e.type === 'interview' && show(e));
+    const tk = base.filter((e) => e.type === 'ticket' && show(e));
+    const tabs = [['all', 'All evidence'], ['try', D.THEMES.try], ['approval', D.THEMES.approval], ['other', D.THEMES.other]]
+      .map(([k, l]) => `<button class="tab" data-filter="${k}" data-fk="filter-${k}" aria-pressed="${f === k}">${esc(l)} <span class="c">${count(k)}</span></button>`).join('');
+    const quotes = iv.map((e) => `<article class="quote" data-ev="${e.id}">
+        <div class="quote-meta">${idTag(e.id)}${segTag(e.seg)}<span class="theme">${esc(D.THEMES[e.theme])}</span></div>
+        <blockquote>“${esc(e.text)}”</blockquote>
+        <div class="who"><b>${esc(e.who)}</b>, ${esc(e.role)} · Simulated interview</div></article>`).join('');
+    const tickets = tk.map((e) => `<tr data-ev="${e.id}"><td>${idTag(e.id)}</td><td>${segTag(e.seg)}</td><td>“${esc(e.text)}”</td><td><span class="theme">${esc(D.THEMES[e.theme])}</span></td></tr>`).join('');
+    return `<section class="panel">
+      <div class="panel-head ev-toolbar"><div><h2>What customers say</h2><p>Interview excerpts and support tickets about the invite step. Every quote is simulated.</p></div>
+        <div class="tabs" role="group" aria-label="Filter evidence by theme">${tabs}</div></div>
+      <div class="sub-head">Interview excerpts <span>${iv.length} shown</span></div>
+      ${iv.length ? `<div class="quotes">${quotes}</div>` : '<div class="empty-row">No interviews in this theme.</div>'}
+      <div class="sub-head">Support tickets <span>${tk.length} shown</span></div>
+      ${tk.length ? `<div class="table-scroll"><table class="data tickets"><thead><tr><th>ID</th><th>Segment</th><th>Ticket</th><th>Theme</th></tr></thead><tbody>${tickets}</tbody></table></div>` : '<div class="empty-row">No tickets in this theme.</div>'}
+    </section>`;
   }
 
-  function candidatesPanel() {
+  function ticketMixPanel() {
+    const shades = ['#2d3440', '#5a6371', '#8b93a0', '#c4c9d1'];
+    const rows = ['small', 'larger'].map((k) => {
+      const t = D.TICKET_THEMES[k], total = t.reduce((s, x) => s + x.count, 0);
+      const bar = t.map((x, i) => `<div style="flex:${x.count};background:${shades[i]};${i === 3 ? 'color:var(--ink)' : ''}" title="${esc(x.label)}: ${x.count}">${pct(x.count / total, 0)}</div>`).join('');
+      const key = t.map((x, i) => `<div><i style="background:${shades[i]}"></i><span>${esc(x.label)}${x.hyp ? ` <span class="muted">· ${x.hyp}</span>` : ''}</span><b>${x.count}</b></div>`).join('');
+      return `<div class="mix-row"><h3>${segTag(k)}<span class="num">${total} tickets</span></h3><div class="mix-bar" role="img" aria-label="${esc(D.SEGMENTS[k].label)} invite tickets by theme">${bar}</div><div class="mix-key">${key}</div></div>`;
+    }).join('');
+    return `<section class="panel"><div class="panel-head"><div><h2>Invite tickets by theme</h2><p>Last 8 weeks, simulated</p></div></div>
+      <div class="panel-body mix-chart">${rows}</div>
+      <div class="panel-foot">Only people who chose to write in are counted, so this shows what is loud, not necessarily what is common.</div></section>`;
+  }
+
+  function viewEvidence() {
+    return `<div class="page-head"><div><h1>${esc(D.QUESTION)}</h1>
+      <p>Loomwork asks new trials to invite a teammate right after workspace setup. Start with where people leave, then read what they say.</p></div></div>
+      <div class="stack">
+        <div class="cols-main">
+          <section class="panel"><div class="panel-head"><div><h2>Funnel by team size</h2><p>Share of sign-ups reaching each step, last 8 weeks (simulated, reused from Growth Experiment Studio)</p></div>
+            <div class="legend"><span><i style="background:var(--seg-small)"></i>Small (1–10 seats)</span><span><i style="background:var(--seg-larger)"></i>Larger (11–200)</span></div></div>
+            <div class="chart-wrap">${funnelChart()}</div>${funnelTable()}
+            <div class="panel-foot">Small teams lose more at workspace setup; larger teams lose most at the invite step. This case study focuses on the invite step.</div></section>
+          ${lossPanel()}
+        </div>
+        <div class="cols-main">${evidencePanel()}${ticketMixPanel()}</div>
+      </div>
+      ${actionbar('', `<button class="btn primary" data-go="investigate" data-fk="next">Rank the hypotheses ${icon('right')}</button>`)}`;
+  }
+
+  /* ---------- step 2: investigate ---------- */
+  function balance(st) {
+    const unit = 100 / 7;
+    const seg = (n, c) => n ? `<span class="${c}" style="width:${n * unit}%"></span>` : '';
+    return `<div class="balance"><div class="balance-bar" aria-hidden="true">${seg(st.s, 's')}${seg(st.m, 'm')}${seg(st.a, 'a')}<span class="z"></span></div>
+      <div class="balance-legend"><span><b>${st.s}</b> for</span><span><b>${st.m}</b> mixed</span><span><b>${st.a}</b> against</span></div></div>`;
+  }
+
+  function boardPanel() {
+    const rows = ranked(state.seg).map((r, i) => {
+      const on = state.hid === r.h.id, ch = state.changed[r.h.id];
+      const status = r.st ? tierPill(r.st) : '<span class="muted">—</span>';
+      const bal = r.st ? balance(r.st) : '<span class="muted small">Choose a segment</span>';
+      const fit = r.tk ? (r.tk.count ? `<div class="fit"><b>${pct(r.tk.share, 0)}</b> <span class="muted">${r.tk.count}/${r.tk.total}</span><div class="bar"><span style="width:${r.tk.share * 100}%"></span></div></div>` : '<div class="fit none">None</div>') : '';
+      const chg = ch ? `<span class="chg" title="Changed from ${esc(A.TIERS[ch.from])}">${icon(ch.dir > 0 ? 'up' : 'down')}Was ${esc(TIER_SHORT[ch.from])}</span>` : '';
+      const chTitle = ch ? ` (changed from ${A.TIERS[ch.from]})` : '';
+      return `<button class="b-row ${ch ? 'changed' : ''}" role="radio" aria-checked="${on}" data-hyp="${r.h.id}" data-row="${r.h.id}" data-fk="hyp-${r.h.id}" aria-label="${esc(`${r.h.id} ${r.h.short}${r.st ? ', ' + r.st.label + chTitle : ''}`)}">
+        <span class="b-rank ${r.st ? '' : 'na'}">${r.st ? i + 1 : '–'}</span>
+        <span class="b-hyp"><span class="t"><span class="radio"></span>${idTag(r.h.id)}${esc(r.h.short)}</span><span class="s">${esc(r.h.statement)}</span></span>
+        <span class="b-status">${status}</span>
+        <span class="b-balance">${bal}</span>
+        <span class="b-fit">${fit}</span>
+        <span class="b-chg">${chg}</span></button>`;
+    }).join('');
+    const segBtns = ['small', 'larger', 'both'].map((k) => `<button data-seg="${k}" data-fk="seg-${k}" aria-pressed="${state.seg === k}"><span class="full">${esc(D.SEGMENTS[k].label)}</span><span class="short">${esc(D.SEGMENTS[k].label.split(' ')[0])}</span> <small>${esc(D.SEGMENTS[k].desc)}</small></button>`).join('');
+    return `<section class="panel board-panel" id="board">
+      <div class="board-controls"><div class="segmented" role="group" aria-label="Customer segment">${segBtns}</div>
+        <div class="board-title"><h2>Hypothesis board</h2><p>Ranked by the evidence known during discovery, for the selected segment</p></div></div>
+      ${state.seg ? '' : `<div class="board-empty">${icon('alert')} Choose a segment to rank the hypotheses. The same hypothesis can lead in one segment and have no support in another.</div>`}
+      <div class="board" role="radiogroup" aria-label="Hypotheses">
+        <div class="b-row h" aria-hidden="true"><span>Rank</span><span>Hypothesis</span><span>Evidence status</span><span>Evidence balance</span><span>Tickets that fit</span><span>Change</span></div>
+        ${rows}</div></section>`;
+  }
+
+  function evRow(e, tone) {
+    const tag = tone === 'a' ? '<span class="pill t-against plain">Argues against</span>' : tone === 'm' ? '<span class="pill t-conflicted plain">Mixed</span>' : '';
+    return `<div class="ev" data-ev="${e.id}"><div class="ev-meta">${idTag(e.id)}<span class="type-tag">${esc(D.TYPES[e.type])}</span>${segTag(e.seg)}${e.followUp ? '<span class="fu-tag">Follow-up evidence</span>' : ''}${tag}</div>“${esc(e.text)}”</div>`;
+  }
+
+  function detailPanel() {
+    const { seg, hid } = state, h = hypOf(hid);
+    const st = A.strength(hid, seg), e = st.evidence, tk = A.ticketShare(hid, seg), gaps = A.gapsFor(hid, seg), fu = A.followUpFor(hid, seg);
+    const sup = e.support.map((x) => evRow(x)).join('') || '<div class="ev"><span class="none">Nothing supports this yet.</span></div>';
+    const mix = e.against.map((x) => evRow(x, 'a')).concat(e.mixed.map((x) => evRow(x, 'm'))).join('') || '<div class="ev"><span class="none">Nothing contradicts it yet. That is a gap, not a good sign.</span></div>';
+    const mis = gaps.map((g) => `<div class="gap-item">${icon('gap')}<span>${esc(g)}</span></div>`).join('');
+    return `<section class="panel" id="evpanel" data-tier="${st.tier}">
+      <div class="panel-head"><div><h2>${idTag(h.id)} ${esc(h.short)} in ${esc(D.SEGMENTS[seg].lower)}</h2><p>${esc(h.statement)}</p></div>${tierPill(st)}</div>
+      <div class="panel-body" style="padding-bottom:14px"><div class="stats-line"><span>Supporting <b data-n="support">${st.s}</b></span><span>Mixed <b data-n="mixed">${st.m}</b></span><span>Against <b data-n="against">${st.a}</b></span>${tk.count ? `<span>Invite tickets that fit <b>${tk.count} of ${tk.total} (${pct(tk.share, 0)})</b></span>` : ''}</div></div>
+      <div class="detail" style="border-top:1px solid var(--rule)">
+        <div class="d-col sup"><h3>Supports <span>${e.support.length}</span></h3>${sup}</div>
+        <div class="d-col mix"><h3>Mixed or against <span>${e.mixed.length + e.against.length}</span></h3>${mix}</div>
+        <div class="d-col mis"><h3>Missing <span>${gaps.length}</span></h3>${mis}</div>
+      </div>
+      ${fu.length ? `<div class="followup" data-followup><h3><span class="fu-tag">Follow-up evidence</span><span>Arrived after discovery, from the Explore-first A/B test. Not counted in the rating.</span></h3>${fu.map((x) => `<div class="ev" data-ev="${x.id}">${idTag(x.id)} ${esc(x.text)}</div>`).join('')}</div>` : ''}
+    </section>`;
+  }
+
+  function plannerPanels() {
     const { seg, hid, picks } = state;
     const full = picks.length >= A.MAX_PICKS;
-    const cards = D.CANDIDATES.map((c) => {
-      const on = picks.includes(c.id), rel = A.candidateRel(c, hid);
-      return `<button class="cand" data-pick="${c.id}" data-fk="pick-${c.id}" aria-pressed="${on}" ${full && !on ? 'disabled' : ''}>
-        <div class="row"><b class="id">${c.id}</b>${segChip(c.seg)}${rel ? toneChip(rel === 'counter' ? 'warn' : rel === 'gap' ? 'good' : 'neutral', A.REL_LABEL[rel]) : toneChip('neutral', 'Off topic for this hypothesis')}</div>
-        <div class="t">${esc(c.title)}</div><div class="n">${esc(c.note)}</div></button>`;
+    const relCls = { confirm: 'confirm', counter: 'counter', gap: 'gap' };
+    const rows = D.CANDIDATES.map((c) => {
+      const on = picks.includes(c.id), rel = A.candidateRel(c, hid), dis = full && !on;
+      return `<tr class="row ${on ? 'on' : ''} ${rel ? '' : 'off'} ${dis ? 'full' : ''}" data-pick="${c.id}">
+        <td><span class="cb-wrap"><input class="cb" type="checkbox" data-pickbox="${c.id}" data-fk="pick-${c.id}" ${on ? 'checked' : ''} ${dis ? 'disabled' : ''} aria-label="${esc(`${c.id} ${c.title}`)}"><span class="check">${icon('check')}</span></span></td>
+        <td>${idTag(c.id)}</td>
+        <td><div class="t">${esc(c.title)}</div><div class="n">${esc(c.note)}</div></td>
+        <td>${segTag(c.seg)}</td>
+        <td><span class="rel ${rel ? relCls[rel] : 'off'}">${rel ? esc(A.REL_LABEL[rel]) : 'Off topic for ' + esc(hid)}</span></td></tr>`;
     }).join('');
     const cov = A.coverage(picks, hid, seg);
-    const checks = cov.checks.map((c) => `<li class="${c.ok ? 'ok' : 'no'}" data-check="${c.key}"><span class="mark">${c.ok ? '✓' : '!'}</span><span>${esc(c.label)}${!c.ok && c.detail ? `<small>${esc(c.detail)}</small>` : ''}</span></li>`).join('');
-    return `<div class="grid-2 section-gap">
-      <section class="card"><h2>Who should we interview next?</h2><p class="muted small" style="margin:4px 0 14px">Choose up to three. A good plan includes someone who could prove the hypothesis wrong. <b data-picked>${picks.length}</b> of ${A.MAX_PICKS} chosen.</p>
-        <div class="cand-grid">${cards}</div></section>
-      <section class="card sticky"><h2>Does this plan test the hypothesis fairly?</h2><p class="muted small" style="margin:4px 0 14px">Checks update as you choose.</p><ul class="checks">${checks}</ul></section></div>`;
+    const okN = cov.checks.filter((c) => c.ok).length;
+    const checks = cov.checks.map((c) => `<li class="${c.ok ? 'ok' : 'no'}" data-check="${c.key}"><span class="mark">${icon(c.ok ? 'check' : 'alert')}</span><span>${esc(c.label)}${!c.ok && c.detail ? `<small>${esc(c.detail)}</small>` : ''}</span></li>`).join('');
+    return `<div class="cols-main">
+      <section class="panel"><div class="panel-head"><div><h2>Who should we interview next?</h2><p>Choose up to three. A good plan includes someone who could prove the hypothesis wrong.</p></div><span class="pill plain t-none num"><b data-picked>${picks.length}</b>&nbsp;of ${A.MAX_PICKS} chosen</span></div>
+        <div class="table-scroll"><table class="data cands"><thead><tr><th></th><th>ID</th><th>Person</th><th>Segment</th><th>Role in this test</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+      <section class="panel sticky"><div class="panel-head"><div><h2>Is this a fair test?</h2><p>${okN} of ${cov.checks.length} checks pass. Updates as you choose.</p></div></div>
+        <div class="panel-body"><div class="meter" aria-hidden="true">${cov.checks.map((c) => `<span class="${c.ok ? 'on' : ''}"></span>`).join('')}</div><ul class="checks">${checks}</ul></div></section></div>`;
   }
 
   function viewInvestigate() {
-    const segBtns = ['small', 'larger', 'both'].map((k) => `<button data-seg="${k}" data-fk="seg-${k}" aria-pressed="${state.seg === k}">${esc(D.SEGMENTS[k].label)} <span class="muted small">${esc(D.SEGMENTS[k].desc)}</span></button>`).join('');
-    const hyps = D.HYPOTHESES.map((h) => {
-      const st = state.seg ? A.strength(h.id, state.seg) : null;
-      return `<button class="choice compact" data-hyp="${h.id}" data-fk="hyp-${h.id}" aria-pressed="${state.hid === h.id}">
-        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><span class="letter">${h.id.slice(1)}</span>${st ? toneChip(st.tone, st.label) : ''}</div>
-        <h3>${esc(h.short)}</h3><p class="hyp">${esc(h.statement)}</p></button>`;
-    }).join('');
-    const pre = !state.seg || !state.hid
-      ? `<div class="empty">Choose a segment and a hypothesis to see which evidence supports it, where it is mixed, and what is missing.</div>` : evidencePanel() + candidatesPanel();
-    return `<div class="intro"><div class="eyebrow">Step 2 of 3 · Choose what to investigate</div>
-      <h1>Pick a segment and a hypothesis</h1>
-      <p class="lede">The same hypothesis can be strong in one segment and unsupported in another. Switch the segment and watch the evidence change.</p></div>
-      <div class="example-bar"><span><b>Short on time?</b> Load an example: larger teams, “approval blocks invites”, and a fair set of interviewees.</span><button class="btn sm" data-example data-fk="example">Load example path</button></div>
-      <section class="card"><div class="card-head"><h2>1. Customer segment</h2><div class="seg" role="group" aria-label="Customer segment">${segBtns}</div></div>
-        <h2 class="step-title" style="margin-top:6px">2. Hypothesis</h2>
-        <p class="muted small" style="margin-bottom:12px">Tags show how strong the evidence known during discovery is for the selected segment.</p>
-        <div class="hyp-grid">${hyps}</div></section>
-      ${pre}
-      <div class="actions"><button class="btn" data-go="evidence" data-fk="back">← Back to evidence</button>
-        <button class="btn primary" data-go="brief" data-fk="next" ${ready() ? '' : 'disabled'}>Create the discovery brief →</button>
-        ${ready() ? '' : '<span class="hint">Choose a segment, a hypothesis and at least one person to interview.</span>'}</div>`;
+    const body = state.seg && state.hid ? detailPanel() + plannerPanels()
+      : state.seg ? `<section class="panel"><div class="empty"><b>Select a hypothesis on the board</b>You will see the case for it, the case against it, and what is still missing.</div></section>` : '';
+    return `<div class="page-head"><div><h1>Rank the hypotheses, then plan who to interview</h1>
+      <p>Switch the segment and watch the board rerank. A hypothesis can lead in one segment and have no support in another.</p></div>
+      <div class="example"><button class="btn sm" data-example data-fk="example">${icon('wand')} Load example path</button></div></div>
+      <div class="stack">${boardPanel()}${body}</div>
+      ${actionbar(`<button class="btn ghost" data-go="evidence" data-fk="back">${icon('left')} Evidence</button>`,
+        `<button class="btn primary" data-go="brief" data-fk="next" ${ready() ? '' : 'disabled'}><span class="full">Create discovery brief</span><span class="short">Create brief</span> ${icon('right')}</button>`,
+        ready() ? '' : 'Choose a segment, a hypothesis and at least one interviewee.')}`;
   }
 
   /* ---------- step 3: brief ---------- */
   function viewBrief() {
     if (!ready()) { state.step = 'investigate'; return viewInvestigate(); }
     const sel = { hid: state.hid, seg: state.seg, picks: state.picks };
-    const b = A.buildBrief(sel), d = b.decision;
+    const b = A.buildBrief(sel), d = b.decision, st = A.strength(sel.hid, sel.seg);
     const fitCls = { well: 'fit-well', partly: 'fit-partly', weak: 'fit-weak' }[d.fit];
     const secs = b.sections.map((s) => {
       const body = s.body ? `<p>${esc(s.body)}</p>` : '';
       const tag = s.ordered ? 'ol' : 'ul';
       const list = s.list ? `<${tag}>${s.list.map((x) => `<li>${esc(x)}</li>`).join('')}</${tag}>` : '';
-      const warn = s.warnings && s.warnings.length ? `<div class="brief-warn"><b>Gaps in this interview plan</b><ul>${s.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : '';
-      return `<div class="brief-sec" data-sec="${s.key}"><h4>${esc(s.title)}${s.chip ? toneChip(A.strength(sel.hid, sel.seg).tone, s.chip) : ''}</h4>${body}${list}${warn}</div>`;
+      const warn = s.warnings && s.warnings.length ? `<div class="doc-warn"><b>Gaps in this interview plan</b><ul>${s.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : '';
+      const [head, aside] = s.title.split(' (');
+      const title = esc(head) + (aside ? `<span class="h3-aside">(${esc(aside)}</span>` : '');
+      return `<div class="doc-sec" data-sec="${s.key}"><h3>${title}${s.chip ? `<br>${tierPill(st)}` : ''}</h3><div>${body}${list}${warn}</div></div>`;
     }).join('');
-    return `<div class="intro"><div class="eyebrow">Step 3 of 3 · Create a discovery brief</div>
-      <h1>Your discovery brief</h1>
-      <p class="lede">Built from your choices. Copy it into a doc or a message to your team.</p></div>
-      <section class="card decision ${fitCls}" data-decision="${d.id}"><div class="eyebrow">Next research decision</div><h2>${esc(d.title)}</h2><p>${esc(d.body)}</p></section>
-      <section class="card brief section-gap" id="brief">
-        <div class="card-head"><div><div class="meta"><span class="sim-tag">Simulated customer data</span></div><h2>${esc(b.title)}</h2><p class="muted small">${esc(b.sim)}</p></div>
-          <div style="display:flex;gap:12px;align-items:center"><span class="copy-status" id="copystatus" role="status">${state.copied ? 'Copied to clipboard' : ''}</span><button class="btn primary" data-copy data-fk="copy">Copy brief</button></div></div>
-        ${secs}</section>
-      <div class="actions"><button class="btn" data-go="investigate" data-fk="back">← Adjust choices</button>
-        <button class="btn" data-restart data-fk="restart">Start over</button></div>`;
+    const cs = state.picks.map((id) => `${id}`).join(', ');
+    return `<div class="page-head"><div><h1>Discovery brief</h1><p>Built from your choices. Copy it into a doc or a message to your team.</p></div></div>
+      <div class="brief-layout">
+        <article class="panel doc" id="brief"><div class="doc-head"><h2>${esc(b.title)}</h2><p>${esc(b.sim)}</p></div>${secs}</article>
+        <aside class="panel sticky">
+          <div class="rail-card decision ${fitCls}" data-decision="${d.id}"><h2 class="decision-title">${esc(d.title)}</h2><p class="decision-body">${esc(d.body)}</p><p class="decision-meta">Next research decision · evidence ${tierPill(st)}</p></div>
+          <dl class="stub" aria-label="Your path"><div><dt>Segment</dt><dd>${esc(D.SEGMENTS[state.seg].label.split(' ')[0])}</dd></div><div><dt>Hypothesis</dt><dd>${esc(state.hid)}</dd></div><div><dt>Interviews</dt><dd>${esc(cs)}</dd></div></dl>
+          <div class="stub-name">${esc(state.hid)} · ${esc(hypOf(state.hid).short)}, ${esc(D.SEGMENTS[state.seg].lower)}</div>
+          <div class="perf" aria-hidden="true"></div>
+          <div class="rail-card"><button class="btn primary block" data-copy data-fk="copy">${icon('copy')} Copy brief as text</button>
+            <div class="copy-status" id="copystatus" role="status">${state.copied ? icon('check') + ' Copied to clipboard' : ''}</div>
+            <div style="display:flex;gap:8px;margin-top:10px"><button class="btn sm block" data-go="investigate" data-fk="back">${icon('left')} Adjust</button><button class="btn sm ghost block" data-restart data-fk="restart">${icon('reset')} Start over</button></div></div>
+        </aside>
+      </div>`;
   }
 
   /* ---------- render + events ---------- */
-  function render() {
+  function rowRects() {
+    const m = {};
+    document.querySelectorAll('[data-row]').forEach((el) => { m[el.dataset.row] = el.getBoundingClientRect().top; });
+    return m;
+  }
+
+  function render(opts = {}) {
     const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
+    const before = opts.flip ? rowRects() : null;
     renderStepper();
     $('#view').innerHTML = state.step === 'evidence' ? viewEvidence() : state.step === 'investigate' ? viewInvestigate() : viewBrief();
     if (active) { const el = document.querySelector(`[data-fk="${active}"]:not(:disabled)`); if (el) el.focus({ preventScroll: true }); }
+    if (before && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      document.querySelectorAll('[data-row]').forEach((el) => {
+        const dy = (before[el.dataset.row] ?? el.getBoundingClientRect().top) - el.getBoundingClientRect().top;
+        if (!dy) return;
+        el.style.transform = `translateY(${dy}px)`;
+        requestAnimationFrame(() => requestAnimationFrame(() => { el.classList.add('flip'); el.style.transform = ''; }));
+        el.addEventListener('transitionend', () => el.classList.remove('flip'), { once: true });
+      });
+    }
   }
 
   function go(step) {
@@ -217,33 +326,58 @@
     window.scrollTo({ top: 0 }); $('#view').focus({ preventScroll: true });
   }
 
+  function setSegment(seg) {
+    if (seg === state.seg) return;
+    const changed = {};
+    if (state.seg) {
+      D.HYPOTHESES.forEach((h) => {
+        const a = A.strength(h.id, state.seg).tier, b = A.strength(h.id, seg).tier;
+        if (a !== b) changed[h.id] = { from: a, to: b, dir: TIER_ORDER.indexOf(a) - TIER_ORDER.indexOf(b) };
+      });
+    }
+    state.seg = seg; state.picks = []; state.changed = changed;
+    render({ flip: true });
+  }
+
   function copyBrief() {
     const text = A.briefText({ hid: state.hid, seg: state.seg, picks: state.picks });
-    const done = () => { state.copied = true; const el = $('#copystatus'); if (el) el.textContent = 'Copied to clipboard'; };
+    const status = (ok) => { const el = $('#copystatus'); if (!el) return; el.className = 'copy-status' + (ok ? '' : ' err'); el.innerHTML = ok ? icon('check') + ' Copied to clipboard' : 'Copy failed. Select the brief text and copy it manually.'; };
+    const done = () => { state.copied = true; status(true); };
     const fallback = () => {
       const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
       document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); done(); } catch (e) { const el = $('#copystatus'); if (el) el.textContent = 'Copy failed. Select the brief text manually.'; }
+      try { document.execCommand('copy'); done(); } catch (e) { status(false); }
       ta.remove();
     };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
   }
 
+  function togglePick(id) {
+    const i = state.picks.indexOf(id);
+    if (i >= 0) state.picks.splice(i, 1); else if (state.picks.length < A.MAX_PICKS) state.picks.push(id);
+    render();
+  }
+
+  document.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (t.dataset && t.dataset.pickbox) togglePick(t.dataset.pickbox);
+  });
+
   document.addEventListener('click', (ev) => {
+    const tr = ev.target.closest('tr[data-pick]');
+    if (tr && !ev.target.closest('input')) {
+      const box = tr.querySelector('input'); if (box && box.disabled) return;
+      return togglePick(tr.dataset.pick);
+    }
     const t = ev.target.closest('button'); if (!t || t.disabled) return;
     const d = t.dataset;
     if (d.go) return go(d.go);
     if (d.filter) { state.filter = d.filter; return render(); }
-    if (d.seg) { state.seg = d.seg; state.picks = []; return render(); }
-    if (d.hyp) { state.hid = d.hyp; state.picks = []; return render(); }
-    if (d.pick) {
-      const i = state.picks.indexOf(d.pick);
-      if (i >= 0) state.picks.splice(i, 1); else if (state.picks.length < A.MAX_PICKS) state.picks.push(d.pick);
-      return render();
-    }
-    if (d.example !== undefined) { state.seg = 'larger'; state.hid = 'H2'; state.picks = ['P3', 'P4', 'P5']; return render(); }
+    if (d.seg) return setSegment(d.seg);
+    if (d.hyp) { if (state.hid !== d.hyp) state.picks = []; state.hid = d.hyp; delete state.changed[d.hyp]; return render(); }
+    if (d.example !== undefined) { state.seg = 'larger'; state.hid = 'H2'; state.picks = ['P3', 'P4', 'P5']; state.changed = {}; return render(); }
     if (d.copy !== undefined) return copyBrief();
-    if (d.restart !== undefined) { Object.assign(state, { step: 'evidence', filter: 'all', seg: null, hid: null, picks: [], copied: false }); render(); window.scrollTo({ top: 0 }); }
+    if (d.restart !== undefined) { Object.assign(state, { step: 'evidence', filter: 'all', seg: null, hid: null, picks: [], copied: false, changed: {} }); render(); window.scrollTo({ top: 0 }); }
   });
 
   render();

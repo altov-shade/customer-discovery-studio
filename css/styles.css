@@ -431,3 +431,7 @@ table.data th { font-variation-settings: "wdth" 80; }
   .segmented button { justify-content: center; }
 }
 @media (max-width: 900px) { .btn .full { display: none; } .btn .short { display: inline; } }
+
+/* Mid-width: keep step tabs on one line */
+.step { white-space: nowrap; }
+@media (max-width: 1200px) { .steps .pathline { display: none; } }
